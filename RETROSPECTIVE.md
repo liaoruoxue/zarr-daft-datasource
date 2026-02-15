@@ -8,9 +8,10 @@
 |------|------|------|------|
 | Mock Storage | `hyperdata/mock_storage.py` | 119 | ✅ |
 | Index Layer | `hyperdata/index_layer.py` | 103 | ✅ |
-| Compute Layer | `hyperdata/zarr_source.py` | 294 | ✅ |
-| Client API | `hyperdata/client.py` | 149 | ✅ |
-| 测试套件 | `tests/` (6 个文件) | 821 | ✅ 52 tests passed |
+| Compute Layer | `hyperdata/zarr_source.py` | 304 | ✅ |
+| Client API | `hyperdata/client.py` | 117 | ✅ |
+| 测试套件 | `tests/` (6 个文件) | 67 tests | ✅ passed |
+| 环境验证 | `scripts/api_check.py` | 120 | ✅ |
 | 示例 | `examples/quickstart.py` | 72 | ✅ |
 | 文档 | `README.md` | 130+ | ✅ |
 
@@ -26,7 +27,7 @@
 - **谓词下推（Pushdown）**：支持 limit 裁剪和 column 投影。
 - **Daft 原生集成**：通过 `DataSource` / `DataSourceTask` / `MicroPartition` 协议，实现了 Zarr → Arrow → Daft DataFrame 的管线。
 
-**AI Ready**：`to_torch_dataloader()` 可直接输出 `torch.Tensor` 批次，经测试可驱动 PyTorch 训练循环（前向 + 反向 + 优化器）。
+**AI Ready**：`to_torch_dataloader()` 基于 Daft 内置的 `to_torch_iter_dataset()` 实现流式输出，每次只物化一个 partition 的数据，避免 OOM。经测试可驱动 PyTorch 训练循环（前向 + 反向 + 优化器）。
 
 ### 1.3 性能数据（小数据集 ~2MB × 5）
 
@@ -151,9 +152,9 @@ tensor = torch.from_numpy(np.ascontiguousarray(arr))
 
 ## 三、架构层面的反思
 
-### 3.1 当前 `to_torch_dataloader()` 的局限
+### 3.1 `to_torch_dataloader()` 的演进（已解决）
 
-当前实现是 **全量 collect 后转 PyTorch**：
+初版实现是 **全量 collect 后转 PyTorch**：
 
 ```python
 rows = df.select("tensor").collect().to_pydict()["tensor"]  # 全部加载到内存
@@ -161,15 +162,19 @@ stacked = np.concatenate(arrays, axis=0)  # 拼接为一个大数组
 full_tensor = torch.from_numpy(stacked)   # 转为 torch tensor
 ```
 
-**问题**：
-- 大数据集时会 OOM（所有数据加载到内存）
-- 丧失了 Daft 流式处理的优势
-- `np.concatenate` + `torch.from_numpy` 有额外的内存拷贝
+**问题**：大数据集时会 OOM，丧失了 Daft 流式处理的优势。
 
-**改进方向**：
-- 实现基于 Daft `iter_partitions()` 的流式 DataLoader
-- 每次只物化一个 partition 的数据
-- 或使用 Daft 的 `to_torch_map_dataset()` / `to_torch_iter_dataset()`（如果后续版本支持）
+**已修复**：发现 Daft 0.6.14 内置了 `df.to_torch_iter_dataset()`，直接返回 PyTorch `IterableDataset`。重构后仅 3 行：
+
+```python
+df = self.to_daft()
+iter_ds = df.to_torch_iter_dataset()
+return DataLoader(iter_ds, batch_size=batch_size)
+```
+
+代码从 44 行减到 13 行，内存占用从 O(全量数据) 降到 O(单 partition)。
+
+**教训**：在自己造轮子之前，先全面检查框架已有的能力。`dir(df)` 一下就能发现 `to_torch_iter_dataset`。
 
 ### 3.2 谓词下推的实现深度
 
@@ -183,13 +188,20 @@ full_tensor = torch.from_numpy(stacked)   # 转为 torch tensor
 
 这需要在 `get_tasks()` 中解析 `pushdowns.filters` Expression 树，提取比较条件，与 Zarr chunk boundary 做匹配。实现复杂度较高，建议作为 v2 特性。
 
-### 3.3 Schema 假设
+### 3.3 Schema 假设（已加校验）
 
-当前代码 **假设所有 Zarr store 的 shape/dtype/chunks 相同**（从第一个 store 推断）。如果 store 之间 shape 不一致，会导致 tensor 列类型不匹配。
+当前代码从第一个 Zarr store 推断 schema（dtype + trailing shape），并在初始化时 **校验所有 store 的一致性**。不一致时抛出 `ValueError`：
 
-生产环境中应：
-- 在 `ingest()` 时记录每个 store 的 shape/dtype/chunks 到 LanceDB
-- `HyperZarrSource` 初始化时验证一致性或支持异构 shape
+```python
+# zarr_source.py __init__
+for zp in zarr_paths[1:]:
+    s, d, _c = _read_zarr_metadata(zp)
+    trailing = s[1:] if len(s) > 1 else (1,)
+    if d != dtype or trailing != self._trailing_shape:
+        raise ValueError(f"Schema mismatch: {zp} ...")
+```
+
+如果生产环境确实需要异构 shape（不同分辨率、不同维度），那属于 **数据预处理/对齐** 的范畴，不应在存储层解决。
 
 ---
 
@@ -205,57 +217,15 @@ uv add --group dev pytest pytest-benchmark
 uv sync
 ```
 
-然后运行这个验证脚本：
+然后运行项目中已包含的验证脚本：
 
-```python
-"""api_check.py — 在写任何业务代码之前运行此脚本"""
-
-# 1. Zarr v3
-import zarr, numpy as np, tempfile, os
-tmp = tempfile.mkdtemp()
-zp = os.path.join(tmp, "test.zarr")
-arr = zarr.open(zp, mode="w", shape=(10,32,32), chunks=(5,32,32), dtype="float32")
-arr[:] = np.random.rand(10,32,32).astype(np.float32)
-arr2 = zarr.open(zp, mode="r")
-assert arr2.shape == (10,32,32)
-assert hasattr(arr2, 'chunks'), "zarr.chunks not available"
-print(f"✅ Zarr {zarr.__version__}: shape={arr2.shape}, chunks={arr2.chunks}, dtype={arr2.dtype}")
-
-# 2. LanceDB — 重点检查 list_tables() 返回类型
-import lancedb
-db = lancedb.connect(os.path.join(tmp, "testdb"))
-db.create_table("t", [{"a": 1, "b": "x"}])
-resp = db.list_tables()
-assert hasattr(resp, 'tables'), f"list_tables() 返回 {type(resp)}，没有 .tables 属性"
-assert "t" in resp.tables, "table 检查失败"
-rows = db.open_table("t").search().where("a > 0").to_list()
-assert len(rows) == 1
-print(f"✅ LanceDB {lancedb.__version__}: list_tables().tables 类型正确")
-
-# 3. Daft DataSource API
-from daft.io.source import DataSource, DataSourceTask
-from daft.io.pushdowns import Pushdowns
-from daft.recordbatch import MicroPartition
-from daft import DataType, Schema, Series
-t = DataType.tensor(DataType.float32())
-s = Series.from_numpy(np.random.rand(2,5,5).astype(np.float32), name="tensor")
-print(f"✅ Daft: DataSource at daft.io.source, tensor type={t}, Series dtype={s.datatype()}")
-
-# 4. MicroPartition.from_pydict with tensor
-mp = MicroPartition.from_pydict({"id": ["a","b"], "tensor": [np.zeros((5,5), dtype=np.float32), np.ones((5,5), dtype=np.float32)]})
-print(f"✅ MicroPartition.from_pydict with tensor: OK")
-
-# 5. DataSource.read() 方法存在
-assert hasattr(DataSource, 'read'), "DataSource.read() 不存在"
-print(f"✅ DataSource.read() 存在")
-
-# 6. PyTorch
-import torch
-t = torch.from_numpy(np.array(np.random.rand(3,3), dtype=np.float32, copy=True))
-print(f"✅ PyTorch {torch.__version__}: tensor from numpy OK")
-
-print("\n🎉 所有 API 验证通过，可以开始开发")
+```bash
+uv run python scripts/api_check.py
 ```
+
+该脚本验证 Zarr v3、LanceDB `list_tables().tables`、Daft DataSource import 路径、tensor 类型、`to_torch_iter_dataset` 可用性、PyTorch from_numpy 等关键 API。所有检查通过后再开始编码。
+
+> 完整代码见 `scripts/api_check.py`。
 
 ### Phase 1：Mock Storage + Index Layer
 
@@ -276,8 +246,9 @@ print("\n🎉 所有 API 验证通过，可以开始开发")
 ### Phase 3：Client API
 
 **关键点**：
-- `to_torch_dataloader()` 中使用 `np.array(t, copy=True)` 避免 read-only warning
-- 考虑流式 DataLoader 替代全量 collect
+- `to_torch_dataloader()` 已使用 Daft 内置的 `df.to_torch_iter_dataset()` 实现流式输出，内存占用 O(单 partition)
+- DataLoader 返回 `dict` 格式（`{"id": ..., "tensor": ...}`），不是裸 `torch.Tensor`
+- 不再需要手动 `np.array(t, copy=True)`，Daft 的 iter dataset 内部处理了类型转换
 
 ### Phase 4：测试
 

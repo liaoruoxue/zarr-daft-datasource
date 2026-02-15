@@ -54,11 +54,12 @@ def main() -> None:
         collected = df_all.collect()
         print(f"Total rows: {len(collected)}")
 
-        # --- Step 5: PyTorch DataLoader ---
-        print("\n=== Step 5: PyTorch DataLoader ===")
+        # --- Step 5: PyTorch DataLoader (streaming) ---
+        print("\n=== Step 5: PyTorch DataLoader (streaming) ===")
         loader = ds.to_torch_dataloader(batch_size=4)
         for i, batch in enumerate(loader):
-            print(f"  Batch {i}: shape={batch.shape}, dtype={batch.dtype}")
+            tensor = batch["tensor"]
+            print(f"  Batch {i}: tensor shape={tensor.shape}, dtype={tensor.dtype}")
             if i >= 2:
                 print("  ...")
                 break

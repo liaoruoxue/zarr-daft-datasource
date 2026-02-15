@@ -220,6 +220,16 @@ class HyperZarrSource(DataSource):
         self._trailing_shape = shape[1:] if len(shape) > 1 else (1,)
         self._chunk_shape_0 = chunks[0]
 
+        # Validate that all stores share the same dtype and trailing shape.
+        for zp in zarr_paths[1:]:
+            s, d, _c = _read_zarr_metadata(zp)
+            trailing = s[1:] if len(s) > 1 else (1,)
+            if d != dtype or trailing != self._trailing_shape:
+                raise ValueError(
+                    f"Schema mismatch: {zp} has dtype={d}, trailing_shape={trailing}; "
+                    f"expected dtype={dtype}, trailing_shape={self._trailing_shape}"
+                )
+
         daft_value_type = _numpy_dtype_to_daft(dtype)
         self._tensor_dtype = DataType.tensor(daft_value_type)
         self._daft_schema = Schema.from_pydict(

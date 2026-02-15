@@ -77,29 +77,32 @@ class TestHyperDatasetToDaft:
 
 
 class TestHyperDatasetTorchDataloader:
-    """Tests for to_torch_dataloader()."""
+    """Tests for to_torch_dataloader() — streaming via Daft IterableDataset."""
 
     def test_dataloader_yields_batches(self, connected_ds):
-        """to_torch_dataloader() yields batches with tensor data."""
+        """to_torch_dataloader() yields batches containing tensor data."""
         loader = connected_ds.to_torch_dataloader(batch_size=2)
         batch = next(iter(loader))
-        assert isinstance(batch, torch.Tensor)
+        # Streaming dataloader yields dicts {"id": ..., "tensor": ...}
+        assert isinstance(batch, dict)
+        assert "tensor" in batch
 
     def test_dataloader_tensor_shapes(self, connected_ds):
-        """Tensor shapes from the dataloader are consistent 2D images."""
+        """Tensor shapes from the dataloader have consistent trailing dims."""
         loader = connected_ds.to_torch_dataloader(batch_size=2)
         batch = next(iter(loader))
-        # Each element should be a 32x32 image slice
-        assert batch.ndim == 3  # (batch_size, 32, 32)
-        assert batch.shape[1:] == (32, 32)
+        tensor = batch["tensor"]
+        # Each tensor element is a (chunk_rows, 32, 32) chunk; trailing dims are 32×32
+        assert tensor.ndim >= 2
+        assert tensor.shape[-2:] == (32, 32)
 
     def test_dataloader_iterates_fully(self, connected_ds):
         """Can iterate through the entire dataloader without errors."""
         loader = connected_ds.to_torch_dataloader(batch_size=4)
         total = 0
         for batch in loader:
-            assert isinstance(batch, torch.Tensor)
-            total += batch.shape[0]
+            assert "tensor" in batch
+            total += 1
         assert total > 0
 
 
@@ -123,7 +126,25 @@ class TestEndToEnd:
         result_filtered = df_filtered.collect()
         assert len(result_filtered) >= 0
 
-        # DataLoader
+        # DataLoader (streaming)
         loader = ds.to_torch_dataloader(batch_size=2)
         batch = next(iter(loader))
-        assert batch.dtype == torch.float32
+        assert "tensor" in batch
+        assert batch["tensor"].dtype == torch.float32
+
+
+class TestErrorPaths:
+    """Tests for error handling."""
+
+    def test_to_daft_no_match_raises(self, connected_ds):
+        """to_daft() raises RuntimeError when filter matches nothing."""
+        # voltage is 100-300, so > 9999 will never match
+        with pytest.raises(RuntimeError, match="No Zarr stores matched"):
+            connected_ds.filter("voltage > 9999").to_daft()
+
+    def test_to_daft_before_ingest_raises(self, dataset_env):
+        """to_daft() on an empty index raises RuntimeError."""
+        _, db_path = dataset_env
+        ds = HyperDataset.connect(db_path)
+        with pytest.raises(RuntimeError, match="No Zarr stores matched"):
+            ds.to_daft()

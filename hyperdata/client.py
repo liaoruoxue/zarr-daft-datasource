@@ -104,10 +104,15 @@ class HyperDataset:
     # ------------------------------------------------------------------
 
     def to_torch_dataloader(self, batch_size: int = 32) -> DataLoader:
-        """Collect data via Daft and wrap it in a PyTorch DataLoader.
+        """Create a **streaming** PyTorch DataLoader backed by Daft.
 
-        Each batch is a :class:`torch.Tensor` of shape
-        ``(batch_size, *chunk_shape)``.
+        Uses Daft's built-in ``to_torch_iter_dataset()`` so data is
+        produced lazily — only one partition is materialised at a time,
+        avoiding full-dataset memory pressure.
+
+        Each item yielded by the underlying ``IterableDataset`` is a dict
+        ``{"id": str, "tensor": torch.Tensor}``.  The returned
+        ``DataLoader`` wraps this with the requested *batch_size*.
 
         Raises
         ------
@@ -115,35 +120,13 @@ class HyperDataset:
             If ``torch`` is not installed.
         """
         try:
-            import torch
-            from torch.utils.data import DataLoader, Dataset
+            from torch.utils.data import DataLoader
         except ImportError as exc:
             raise ImportError(
                 "PyTorch is required for to_torch_dataloader(). "
-                "Install it with: pip install torch"
+                "Install it with: uv add torch"
             ) from exc
 
         df = self.to_daft()
-        rows = df.select("tensor").collect().to_pydict()["tensor"]
-
-        import numpy as np
-
-        arrays = [np.asarray(t) for t in rows]
-        if not arrays:
-            raise RuntimeError("Collected DataFrame has no tensor rows.")
-
-        stacked = np.concatenate(arrays, axis=0)
-        full_tensor = torch.from_numpy(stacked)
-
-        class _TensorDataset(Dataset):
-            def __init__(self, tensor: torch.Tensor) -> None:
-                self._tensor = tensor
-
-            def __len__(self) -> int:
-                return self._tensor.shape[0]
-
-            def __getitem__(self, idx: int) -> torch.Tensor:
-                return self._tensor[idx]
-
-        dataset = _TensorDataset(full_tensor)
-        return DataLoader(dataset, batch_size=batch_size, shuffle=False)
+        iter_ds = df.to_torch_iter_dataset()
+        return DataLoader(iter_ds, batch_size=batch_size)

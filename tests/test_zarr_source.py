@@ -7,7 +7,13 @@ import pytest
 import zarr
 
 from hyperdata.mock_storage import generate_single_zarr
-from hyperdata.zarr_source import HyperZarrSource
+from hyperdata.zarr_source import (
+    HyperZarrSource,
+    _batch_slices,
+    _ChunkSlice,
+    _numpy_dtype_to_daft,
+    _sample_id_from_path,
+)
 
 
 @pytest.fixture
@@ -57,6 +63,21 @@ class TestSchemaInference:
         expected = DataType.tensor(DataType.float32())
         assert schema["tensor"].dtype == expected
 
+    def test_schema_mismatch_raises(self, tmp_path):
+        """Mismatched dtype or trailing shape across stores raises ValueError."""
+        # Store A: float32, (10, 32, 32)
+        dir_a = str(tmp_path / "a")
+        generate_single_zarr(dir_a, shape=(10, 32, 32), chunks=(5, 32, 32))
+        path_a = os.path.join(dir_a, "sample.zarr")
+
+        # Store B: float32 but different trailing shape (10, 16, 16)
+        dir_b = str(tmp_path / "b")
+        generate_single_zarr(dir_b, shape=(10, 16, 16), chunks=(5, 16, 16))
+        path_b = os.path.join(dir_b, "sample.zarr")
+
+        with pytest.raises(ValueError, match="Schema mismatch"):
+            HyperZarrSource([path_a, path_b])
+
 
 class TestRead:
     """Tests for HyperZarrSource.read() via Daft."""
@@ -97,6 +118,17 @@ class TestRead:
         ids = result.to_pydict()["id"]
         assert all(isinstance(i, str) and len(i) > 0 for i in ids)
 
+    def test_tensor_data_matches_zarr(self, single_zarr):
+        """Data read via HyperZarrSource matches direct Zarr read."""
+        arr_direct = np.asarray(zarr.open(single_zarr, mode="r")[:])
+
+        source = HyperZarrSource([single_zarr])
+        df = source.read()
+        tensors = df.collect().to_pydict()["tensor"]
+        arr_via_source = np.concatenate([np.asarray(t) for t in tensors], axis=0)
+
+        np.testing.assert_array_equal(arr_direct, arr_via_source)
+
 
 class TestPushdowns:
     """Tests for column pruning and limit pushdown."""
@@ -123,3 +155,73 @@ class TestPushdowns:
         """Constructing HyperZarrSource with empty paths raises ValueError."""
         with pytest.raises(ValueError, match="non-empty"):
             HyperZarrSource([])
+
+
+class TestBatchSlices:
+    """Unit tests for _batch_slices smart batching logic."""
+
+    def test_single_slice_one_batch(self):
+        """A single slice produces one batch."""
+        slices = [_ChunkSlice("a.zarr", "s0", 0, 10)]
+        batches = _batch_slices(slices, bytes_per_element=4, trailing_shape=(32, 32))
+        assert len(batches) == 1
+        assert batches[0] == slices
+
+    def test_empty_slices(self):
+        """Empty input produces no batches."""
+        assert _batch_slices([], 4, (32, 32)) == []
+
+    def test_splits_when_exceeding_target(self):
+        """Slices exceeding target bytes are split into multiple batches."""
+        # Each slice: 10 rows * 32*32 * 4 bytes = 40960 bytes
+        slices = [_ChunkSlice("a.zarr", "s0", i * 10, (i + 1) * 10) for i in range(10)]
+        # Target 100KB -> should split 10 slices (~400KB total) into multiple batches
+        batches = _batch_slices(slices, bytes_per_element=4, trailing_shape=(32, 32), target_bytes=100_000)
+        assert len(batches) > 1
+        # All slices accounted for
+        total = sum(len(b) for b in batches)
+        assert total == 10
+
+    def test_respects_target_size(self):
+        """Each batch stays within target size (except the first slice)."""
+        slices = [_ChunkSlice("a.zarr", "s0", i * 5, (i + 1) * 5) for i in range(20)]
+        # Each slice: 5 * 16*16 * 4 = 5120 bytes
+        target = 20_000  # ~3-4 slices per batch
+        batches = _batch_slices(slices, bytes_per_element=4, trailing_shape=(16, 16), target_bytes=target)
+        for batch in batches:
+            batch_bytes = sum((s.stop - s.start) * 16 * 16 * 4 for s in batch)
+            # First slice always goes in; subsequent slices may push over, but only by one slice
+            assert batch_bytes <= target + 5120
+
+
+class TestSampleIdFromPath:
+    """Unit tests for _sample_id_from_path helper."""
+
+    def test_typical_path(self):
+        result = _sample_id_from_path("/data/raw/exp_2024_01/sample_0/sample.zarr")
+        assert "exp_2024_01" in result
+        assert "sample_0" in result
+
+    def test_short_path(self):
+        result = _sample_id_from_path("/data/test.zarr")
+        assert len(result) > 0
+
+    def test_trailing_slash(self):
+        result = _sample_id_from_path("/data/raw/exp/sample/store.zarr/")
+        assert len(result) > 0
+
+
+class TestNumpyDtypeToDaft:
+    """Unit tests for _numpy_dtype_to_daft helper."""
+
+    def test_float32(self):
+        from daft import DataType
+        assert _numpy_dtype_to_daft(np.dtype("float32")) == DataType.float32()
+
+    def test_int64(self):
+        from daft import DataType
+        assert _numpy_dtype_to_daft(np.dtype("int64")) == DataType.int64()
+
+    def test_unsupported_dtype_raises(self):
+        with pytest.raises(ValueError, match="Unsupported numpy dtype"):
+            _numpy_dtype_to_daft(np.dtype("complex128"))

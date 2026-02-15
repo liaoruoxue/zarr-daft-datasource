@@ -135,3 +135,21 @@ class TestListAll:
         idx = MetadataIndex(db_path)
         records = idx.list_all()
         assert records == []
+
+
+class TestDuplicateIngest:
+    """Tests for ingesting the same data multiple times."""
+
+    def test_double_ingest_doubles_records(self, tmp_path, sample_dataset):
+        """Ingesting the same directory twice adds duplicate records."""
+        data_dir, _ = sample_dataset
+        db_path = str(tmp_path / "dup.lancedb")
+        idx = MetadataIndex(db_path)
+
+        count1 = idx.ingest(data_dir)
+        count2 = idx.ingest(data_dir)
+        assert count1 == 4
+        assert count2 == 4
+
+        all_records = idx.list_all()
+        assert len(all_records) == 8  # duplicates are added

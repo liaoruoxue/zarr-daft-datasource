@@ -273,8 +273,8 @@ Daft 引擎的初始化和调度有固定开销（~6ms）。Demo 测试数据仅
 
 ### 7.7 存储模拟是本地文件系统
 
-Demo 用本地路径模拟 TOS 对象存储。正式开发需要：
-- 替换 `zarr.open(local_path)` 为 `zarr.open(store=TosStore(...))`
+Demo 用本地路径模拟 S3 兼容对象存储。正式开发需要：
+- 替换 `zarr.open(local_path)` 为 `zarr.open(store=S3Store(...))`
 - 或使用 `fsspec` 抽象层
 
 ---
@@ -285,7 +285,7 @@ Demo 用本地路径模拟 TOS 对象存储。正式开发需要：
 
 ```
 Phase 0: 环境验证           → uv sync + scripts/api_check.py
-Phase 1: 存储层对接         → 替换 mock_storage 为真实 TOS/S3 Zarr 读取
+Phase 1: 存储层对接         → 替换 mock_storage 为真实 S3 兼容存储的 Zarr 读取
 Phase 2: 元数据 Schema 扩展 → 动态字段、去重、upsert
 Phase 3: 性能调优           → 大数据集 benchmark、chunk 级谓词下推
 Phase 4: 生产化             → 错误处理、日志、监控、CI/CD

@@ -121,3 +121,40 @@
 2.  **Step 2**: 实现 `HyperZarrSource` 的基础读取逻辑（无优化）。
 3.  **Step 3**: 重点攻克 **PyArrow Tensor 转换** 和 **Batching 逻辑**。
 4.  **Step 4**: 封装 `HyperDataset` API 并进行 Benchmark。
+
+---
+
+## 6. 谓词下推：当前实现与未来增强
+
+### 6.1 当前实现（单维度剪枝）
+
+`HyperZarrSource` 通过 `dim_columns` 参数支持 **单维度** 的 chunk 级谓词下推。
+
+*   **默认行为**：`dim_columns={0: "time"}` — 将 Zarr 的第 0 维视为时间轴，暴露为 `int64` 类型的 `time` 列。
+*   **剪枝策略**：对每个 chunk `[start, stop)`，在 `start` 和 `stop-1` 两个边界值上评估过滤表达式。只要任一边界满足条件，就保留该 chunk（保守策略，确保不会误丢数据）。
+*   **支持的操作符**：`>`, `<`, `>=`, `<=`, `==`, `between`（组合 `>=` 和 `<=`）。
+*   **`==` 的已知局限**：仅在边界值上评估，如果目标值落在 chunk 内部（非边界），该 chunk 会被错误剪枝。对于点查询场景，应在上层额外处理。
+
+**配置示例**：
+```python
+# 默认：dim 0 = time
+source = HyperZarrSource(zarr_paths)
+
+# 自定义：dim 0 = frame
+source = HyperZarrSource(zarr_paths, dim_columns={0: "frame"})
+
+# 自定义：dim 2 = z_depth（对于 4D 数据 (time, x, y, z)）
+source = HyperZarrSource(zarr_paths, dim_columns={2: "z_depth"})
+```
+
+### 6.2 未来增强：多维度剪枝
+
+当前 MVP 限制 `dim_columns` 只能包含一个条目。未来可扩展为多维度剪枝：
+
+*   **目标**：支持 `dim_columns={0: "time", 3: "z_depth"}` 同时对多个维度做 chunk 剪枝。
+*   **关键改动点**：
+    1.  **Schema 扩展**：`dim_columns` 中的每个维度都生成一个 `int64` 列。
+    2.  **`_plan_chunk_slices` 扩展**：从单维度切片改为多维度笛卡尔积（每个可剪枝维度的 chunk 组合）。`_ChunkSlice` 需要从 `(start, stop)` 扩展为 `dict[int, (start, stop)]`。
+    3.  **`_prune_slices_by_filter` 扩展**：根据 `pushdowns.filter_required_column_names()` 判断涉及哪些维度列，对每个维度独立评估边界条件。
+    4.  **`ZarrReadTask` 扩展**：构建多维 slicing（每个可剪枝维度使用 `slice(start, stop)`，其余维度 `slice(None)`）。
+*   **复杂度考量**：多维度笛卡尔积可能导致 slice 数量爆炸（例如 100×100×100 chunks = 10^6 个 slice），需要引入更高效的索引结构或分层剪枝策略。

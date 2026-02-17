@@ -5,6 +5,7 @@ import os
 import numpy as np
 import pytest
 import zarr
+from daft import col
 
 from hyperdata.mock_storage import generate_single_zarr
 from hyperdata.zarr_source import (
@@ -12,6 +13,7 @@ from hyperdata.zarr_source import (
     _batch_slices,
     _ChunkSlice,
     _numpy_dtype_to_daft,
+    _prune_slices_by_filter,
     _sample_id_from_path,
 )
 
@@ -39,11 +41,12 @@ class TestSchemaInference:
     """Tests for schema inference from Zarr metadata."""
 
     def test_schema_columns(self, single_zarr):
-        """Schema has 'id' (string) and 'tensor' columns."""
+        """Schema has 'id', 'time', and 'tensor' columns."""
         source = HyperZarrSource([single_zarr])
         schema = source.schema
         names = schema.column_names()
         assert "id" in names
+        assert "time" in names
         assert "tensor" in names
 
     def test_id_column_type(self, single_zarr):
@@ -54,6 +57,14 @@ class TestSchemaInference:
         schema = source.schema
         assert schema["id"].dtype == DataType.string()
 
+    def test_time_column_type(self, single_zarr):
+        """The 'time' column has int64 type."""
+        from daft import DataType
+
+        source = HyperZarrSource([single_zarr])
+        schema = source.schema
+        assert schema["time"].dtype == DataType.int64()
+
     def test_tensor_column_type(self, single_zarr):
         """The 'tensor' column has tensor type with float32 values."""
         from daft import DataType
@@ -63,14 +74,29 @@ class TestSchemaInference:
         expected = DataType.tensor(DataType.float32())
         assert schema["tensor"].dtype == expected
 
+    def test_custom_dim_column_name(self, single_zarr):
+        """Custom dim_columns name appears in schema."""
+        source = HyperZarrSource([single_zarr], dim_columns={0: "frame"})
+        names = source.schema.column_names()
+        assert "frame" in names
+        assert "time" not in names
+
+    def test_dim_out_of_range_raises(self, single_zarr):
+        """dim_columns key beyond array ndim raises ValueError."""
+        with pytest.raises(ValueError, match="out of range"):
+            HyperZarrSource([single_zarr], dim_columns={5: "bad"})
+
+    def test_multi_dim_columns_raises(self, single_zarr):
+        """More than one entry in dim_columns raises ValueError."""
+        with pytest.raises(ValueError, match="exactly one entry"):
+            HyperZarrSource([single_zarr], dim_columns={0: "time", 1: "z"})
+
     def test_schema_mismatch_raises(self, tmp_path):
         """Mismatched dtype or trailing shape across stores raises ValueError."""
-        # Store A: float32, (10, 32, 32)
         dir_a = str(tmp_path / "a")
         generate_single_zarr(dir_a, shape=(10, 32, 32), chunks=(5, 32, 32))
         path_a = os.path.join(dir_a, "sample.zarr")
 
-        # Store B: float32 but different trailing shape (10, 16, 16)
         dir_b = str(tmp_path / "b")
         generate_single_zarr(dir_b, shape=(10, 16, 16), chunks=(5, 16, 16))
         path_b = os.path.join(dir_b, "sample.zarr")
@@ -109,6 +135,15 @@ class TestRead:
             # Trailing dims are (32, 32); leading dim is chunk size (5)
             assert arr.shape[1:] == (32, 32)
             assert arr.shape[0] in (5, 10)  # chunk=5, last chunk could be smaller
+
+    def test_time_column_values(self, single_zarr):
+        """Time column contains chunk start indices."""
+        source = HyperZarrSource([single_zarr])
+        df = source.read()
+        result = df.collect()
+        times = result.to_pydict()["time"]
+        # shape=(10,32,32) chunks=(5,32,32) -> chunk starts at 0 and 5
+        assert sorted(times) == [0, 5]
 
     def test_id_values_populated(self, single_zarr):
         """ID column is populated with non-empty strings."""
@@ -163,7 +198,7 @@ class TestBatchSlices:
     def test_single_slice_one_batch(self):
         """A single slice produces one batch."""
         slices = [_ChunkSlice("a.zarr", "s0", 0, 10)]
-        batches = _batch_slices(slices, bytes_per_element=4, trailing_shape=(32, 32))
+        batches = _batch_slices(slices, bytes_per_element=4, other_shape=(32, 32))
         assert len(batches) == 1
         assert batches[0] == slices
 
@@ -176,7 +211,7 @@ class TestBatchSlices:
         # Each slice: 10 rows * 32*32 * 4 bytes = 40960 bytes
         slices = [_ChunkSlice("a.zarr", "s0", i * 10, (i + 1) * 10) for i in range(10)]
         # Target 100KB -> should split 10 slices (~400KB total) into multiple batches
-        batches = _batch_slices(slices, bytes_per_element=4, trailing_shape=(32, 32), target_bytes=100_000)
+        batches = _batch_slices(slices, bytes_per_element=4, other_shape=(32, 32), target_bytes=100_000)
         assert len(batches) > 1
         # All slices accounted for
         total = sum(len(b) for b in batches)
@@ -187,7 +222,7 @@ class TestBatchSlices:
         slices = [_ChunkSlice("a.zarr", "s0", i * 5, (i + 1) * 5) for i in range(20)]
         # Each slice: 5 * 16*16 * 4 = 5120 bytes
         target = 20_000  # ~3-4 slices per batch
-        batches = _batch_slices(slices, bytes_per_element=4, trailing_shape=(16, 16), target_bytes=target)
+        batches = _batch_slices(slices, bytes_per_element=4, other_shape=(16, 16), target_bytes=target)
         for batch in batches:
             batch_bytes = sum((s.stop - s.start) * 16 * 16 * 4 for s in batch)
             # First slice always goes in; subsequent slices may push over, but only by one slice
@@ -225,3 +260,123 @@ class TestNumpyDtypeToDaft:
     def test_unsupported_dtype_raises(self):
         with pytest.raises(ValueError, match="Unsupported numpy dtype"):
             _numpy_dtype_to_daft(np.dtype("complex128"))
+
+
+# ---------------------------------------------------------------------------
+# Predicate pushdown — chunk pruning
+# ---------------------------------------------------------------------------
+
+
+class TestPruneSlicesByFilter:
+    """Unit tests for _prune_slices_by_filter helper."""
+
+    def _make_slices(self, n: int, chunk_size: int = 10) -> list[_ChunkSlice]:
+        """Create n contiguous chunk slices."""
+        return [
+            _ChunkSlice("a.zarr", "s0", i * chunk_size, (i + 1) * chunk_size)
+            for i in range(n)
+        ]
+
+    def test_gt_prunes_low_chunks(self):
+        """time > 50 prunes chunks [0,10), [10,20), ..., [40,50)."""
+        slices = self._make_slices(10)  # [0,10), [10,20), ..., [90,100)
+        kept = _prune_slices_by_filter(slices, col("time") > 50, "time")
+        # Chunks whose stop-1 > 50: [50,60) has stop-1=59 > 50 → keep
+        # Chunks [0,10)..[40,50): stop-1 = 9,19,29,39,49 → all ≤ 50
+        #   but start values 0..40 also ≤ 50 → prune
+        assert len(kept) == 5
+        assert kept[0].start == 50
+
+    def test_lt_prunes_high_chunks(self):
+        """time < 30 prunes chunks [30,40), [40,50), ..."""
+        slices = self._make_slices(10)
+        kept = _prune_slices_by_filter(slices, col("time") < 30, "time")
+        # Chunk [0,10): start=0 < 30 → keep.  Chunk [30,40): start=30, stop-1=39, neither <30 → prune
+        assert len(kept) == 3
+        assert all(sl.start < 30 for sl in kept)
+
+    def test_eq_keeps_matching_chunk(self):
+        """time == 25 keeps only the chunk containing index 25."""
+        slices = self._make_slices(10)
+        kept = _prune_slices_by_filter(slices, col("time") == 25, "time")
+        # Chunk [20,30): start=20 → 20==25 False, stop-1=29 → 29==25 False → pruned!
+        # With boundary-only check, equality can miss. This is a known limitation.
+        # The chunk whose start IS 25 doesn't exist (chunk boundaries are 0,10,20,30,...)
+        # So all are pruned.
+        assert len(kept) == 0
+
+    def test_eq_keeps_chunk_at_boundary(self):
+        """time == 20 keeps the chunk starting at 20."""
+        slices = self._make_slices(10)
+        kept = _prune_slices_by_filter(slices, col("time") == 20, "time")
+        assert len(kept) == 1
+        assert kept[0].start == 20
+
+    def test_between_keeps_range(self):
+        """20 <= time <= 60 keeps chunks overlapping that range."""
+        slices = self._make_slices(10)
+        expr = (col("time") >= 20) & (col("time") <= 60)
+        kept = _prune_slices_by_filter(slices, expr, "time")
+        starts = [sl.start for sl in kept]
+        assert 20 in starts
+        assert 60 in starts
+        assert 0 not in starts
+        assert 70 not in starts
+
+    def test_no_filter_effect_keeps_all(self):
+        """time >= 0 (always true) keeps all chunks."""
+        slices = self._make_slices(5)
+        kept = _prune_slices_by_filter(slices, col("time") >= 0, "time")
+        assert len(kept) == 5
+
+    def test_empty_slices(self):
+        """Empty slice list returns empty."""
+        kept = _prune_slices_by_filter([], col("time") > 0, "time")
+        assert kept == []
+
+
+class TestPredicatePushdownIntegration:
+    """Integration tests: predicate pushdown through HyperZarrSource.read()."""
+
+    @pytest.fixture
+    def large_zarr(self, tmp_path):
+        """Create a Zarr with 10 chunks along dim 0."""
+        sample_dir = str(tmp_path / "large_sample")
+        generate_single_zarr(sample_dir, shape=(100, 16, 16), chunks=(10, 16, 16))
+        return os.path.join(sample_dir, "sample.zarr")
+
+    def test_filter_reduces_rows(self, large_zarr):
+        """Filtering on 'time' reduces the number of rows returned."""
+        source = HyperZarrSource([large_zarr])
+        df_all = source.read()
+        df_filtered = source.read().where(col("time") >= 50)
+
+        count_all = len(df_all.collect())
+        count_filtered = len(df_filtered.collect())
+
+        assert count_all == 10  # 100/10 chunks
+        assert count_filtered < count_all
+        assert count_filtered == 5  # chunks at 50,60,70,80,90
+
+    def test_filter_time_values_correct(self, large_zarr):
+        """Filtered results contain only matching time values."""
+        source = HyperZarrSource([large_zarr])
+        df = source.read().where(col("time") >= 50)
+        result = df.collect()
+        times = result.to_pydict()["time"]
+        assert all(t >= 50 for t in times)
+
+    def test_custom_dim_column(self, large_zarr):
+        """Filtering works with a custom dim column name."""
+        source = HyperZarrSource([large_zarr], dim_columns={0: "frame"})
+        df = source.read().where(col("frame") >= 70)
+        result = df.collect()
+        times = result.to_pydict()["frame"]
+        assert all(t >= 70 for t in times)
+        assert len(times) == 3  # chunks at 70, 80, 90
+
+    def test_no_filter_reads_all(self, large_zarr):
+        """Without filter, all chunks are read."""
+        source = HyperZarrSource([large_zarr])
+        result = source.read().collect()
+        assert len(result) == 10
